@@ -54,6 +54,8 @@ const REALTEK_MANUFACTURER: u16 = 0x005D;
 // Real adapter resets requested by the vendor driver, oldest first.
 const MAX_ADAPTER_RESETS: usize = 3;
 const ADAPTER_RESET_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+// How often a session checks that Windows still runs the virtual adapter's driver.
+const DRIVER_CHECK: Duration = Duration::from_secs(5);
 /// State detail: usbip-win2 is installed but its driver loads only after Windows restarts.
 const USBIP_RESTART: &str = "usbip-restart";
 // While WinUSB waits for the adapter to be free: the first wait before re-plugging it again, doubled up to the last.
@@ -68,6 +70,25 @@ const REPLUG_WAIT: Duration = Duration::from_secs(15);
 // usbip.exe's attach error while usbip-win2's driver is not loaded.
 fn usbip_not_loaded(error: &str) -> bool {
     error.to_ascii_lowercase().contains("vhci device not found")
+}
+
+// The problem code once Windows has given up on the driver, None when `ended` first. Two checks in a row, as a driver
+// update or an adapter reset shows one briefly. A problem that a user, an install or a restart ends (turned off, no
+// driver yet, 14 and 38) is no failure.
+fn watch_driver(mut problem: impl FnMut() -> u32, mut ended: impl FnMut() -> bool) -> Option<u32> {
+    // CM_PROB_FAILED_START, FAILED_ADD, FAILED_DRIVER_ENTRY, DRIVER_FAILED_LOAD, FAILED_POST_START, DRIVER_BLOCKED and
+    // UNSIGNED_DRIVER.
+    const GAVE_UP: [u32; 7] = [10, 31, 37, 39, 43, 48, 52];
+    let mut failing = false;
+    while !ended() {
+        let code = problem();
+        let failed = GAVE_UP.contains(&code);
+        if failed && failing {
+            return Some(code);
+        }
+        failing = failed;
+    }
+    None
 }
 
 /// What a failed takeover step reports; the supervisor only logs it.
@@ -629,13 +650,13 @@ impl Engine {
             }
             self.set_state(ServiceState::Starting, "");
             let started = SystemTime::now();
-            let failed = match self.run_session(&id) {
+            let result = self.run_session(&id);
+            // A replug after resume is no failure, however short the session was.
+            let resumed = self.resume_restart.swap(false, Ordering::SeqCst);
+            let failed = match result {
                 Ok(ended) => {
                     log::info("engine", format!("session ended: {ended}"));
-                    // A replug after resume is no failure, however short the session was.
-                    let failed = since(started) < HEALTHY_SESSION && !self.resume_restart.load(Ordering::SeqCst);
-                    self.resume_restart.store(false, Ordering::SeqCst);
-                    failed
+                    since(started) < HEALTHY_SESSION && !resumed
                 }
                 Err(e) if usbip_not_loaded(&e.to_string()) || UsbIpServer::readiness() != Readiness::Ready => {
                     // usbip-win2's driver is gone (an update waiting for a restart): not the adapter's failure, so
@@ -646,7 +667,7 @@ impl Engine {
                 }
                 Err(e) => {
                     log::error("engine", "takeover failed", &e);
-                    true
+                    !resumed
                 }
             };
             if self.stop.is_cancelled() {
@@ -771,6 +792,7 @@ impl Engine {
         let mut bus = String::new();
         let mut port = 0;
         let mut server_used = None;
+        let mut driver_problem = None;
         let body = (|| -> Result<(), SessionError> {
             // Forget hidden audio nodes of virtual adapters with another serial; this one's carry the audio
             // endpoints and their settings.
@@ -823,7 +845,18 @@ impl Engine {
                 }))
             };
             self.set_state(ServiceState::Running, "");
-            current.run();
+            let ended = Event::new(true);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let problem = || radio_driver::virtual_problem(id, device.serial());
+                    driver_problem = watch_driver(problem, || wait_any(&[&ended], Some(DRIVER_CHECK)).is_some());
+                    if driver_problem.is_some() {
+                        current.dispose();
+                    }
+                });
+                current.run();
+                ended.set();
+            });
             Ok(())
         })();
         drop(finally);
@@ -838,6 +871,16 @@ impl Engine {
             if let Some(server) = server_used {
                 server.stop_reconnect(&bus);
             }
+        }
+        if let Some(code) = driver_problem
+            && !self.stop.is_cancelled()
+        {
+            // Counts as a failed takeover, so the Guard gives the adapter back to Windows if it keeps failing. The next
+            // one starts on a re-plugged adapter, as the chip itself may be what the driver could not start.
+            if radio_driver::cycle_port(id) {
+                self.wait_replugged(id);
+            }
+            return Err(format!("Windows could not start the virtual adapter's driver (Code {code})").into());
         }
         let link = lock(&gate).link.clone();
         Ok(if self.stop.is_cancelled() {
@@ -1427,6 +1470,34 @@ pub(crate) fn reg_subkeys(key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What the watch returns for these problem codes, one per check, before the session ends.
+    fn watched(codes: &[u32]) -> Option<u32> {
+        let left = std::cell::Cell::new(codes);
+        watch_driver(
+            || {
+                let (&code, rest) = left.get().split_first().unwrap();
+                left.set(rest);
+                code
+            },
+            || left.get().is_empty(),
+        )
+    }
+
+    #[test]
+    fn a_driver_windows_gave_up_on_ends_the_session() {
+        assert_eq!(watched(&[43, 43]), Some(43));
+        assert_eq!(watched(&[0, 0, 10, 10, 0]), Some(10));
+        assert_eq!(watched(&[37, 37]), Some(37));
+    }
+
+    #[test]
+    fn a_brief_or_harmless_problem_keeps_the_session() {
+        assert_eq!(watched(&[]), None);
+        assert_eq!(watched(&[0, 43, 0, 43, 0]), None);
+        // Turned off in Device Manager (22), its driver still being installed (28), or waiting for a restart (14, 38).
+        assert_eq!(watched(&[22, 22, 22, 28, 28, 14, 14, 38, 38]), None);
+    }
 
     #[test]
     fn mic_name_cannot_forge_log_lines() {

@@ -374,6 +374,28 @@ pub fn is_disabled(instance_id: &str) -> bool {
     locate(instance_id, 0).and_then(status).is_some_and(|(_, problem)| problem == 22)
 }
 
+/// Problem code of the virtual adapter shown for `instance_id` under `serial`, or of its Bluetooth function when it is
+/// composite; 0 while it has none or is not there. It has the real adapter's hardware ID, so its serial tells it apart.
+pub fn virtual_problem(instance_id: &str, serial: &str) -> u32 {
+    let device = usb_device(instance_id);
+    let Some(root) = locate(&format!(r"{device}\{serial}"), 0) else { return 0 };
+    let problem = |dev| status(dev).map_or(0, |(_, problem)| problem);
+    let mut child = 0u32;
+    if problem(root) == 0
+        && unsafe { CM_Get_Child(&mut child, root, 0) }.0 == 0
+        && get_instance_id(child).is_some_and(|id| starts_with_ci(&id, &format!("{device}&MI_")))
+    {
+        return problem(child);
+    }
+    problem(root)
+}
+
+// `USB\VID_x&PID_y` of an adapter or of one function of it.
+fn usb_device(instance_id: &str) -> &str {
+    let hardware = instance_id.rsplit_once('\\').map_or(instance_id, |(hardware, _)| hardware);
+    find_ci(hardware, "&MI_").map_or(hardware, |function| &hardware[..function])
+}
+
 pub fn is_on_win_usb(instance_id: &str) -> bool {
     get_service(instance_id).is_some_and(|s| eq_ci(&s, "WinUSB"))
 }
@@ -860,11 +882,7 @@ fn is_audio_profile(instance_id: &str) -> bool {
 /// Other nodes of the adapter's USB model (for a function, the whole device's), e.g. the virtual adapter's.
 pub fn other_instances(instance_id: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    let Some(slash) = instance_id.rfind('\\') else { return ids };
-    let mut device = instance_id[..slash].to_string();
-    if let Some(function) = find_ci(&device, "&MI_") {
-        device.truncate(function);
-    }
+    let device = usb_device(instance_id);
     let Some(key) = open_or_none(&format!(r"{ENUM_KEY}\{device}")) else { return ids };
     for instance in key.subkey_names().unwrap_or_default() {
         let id = format!(r"{device}\{instance}");
