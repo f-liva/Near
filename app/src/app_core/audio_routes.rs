@@ -303,9 +303,10 @@ impl Router {
         if ears.contains(&Some(true)) && !self.previous.is_empty() {
             self.previous.retain(|role, id| {
                 let role = ERole(*role);
-                if routes.current(role).as_deref() != Some(&self.last)
-                    || !outputs.iter().any(|e| e.id == self.last && !is_virtual(e))
-                {
+                // The role goes back from any speakers, not only the ones Near picked: Windows moves it between them
+                // by itself (an HDMI output that comes back takes it). A mixer or another headset is the user's choice.
+                let current = routes.current(role);
+                if !outputs.iter().any(|e| Some(e.id.as_str()) == current.as_deref() && is_speaker_target(e, pair)) {
                     return false;
                 }
                 // The ear report can arrive before Windows finishes activating the output.
@@ -853,6 +854,19 @@ mod tests {
         // Back but not worn: the speakers stay.
         router.update([Some(false); 2], &pair, &outputs, &[], &mut routes);
         assert_eq!(routes.current(eConsole).as_deref(), Some("speakers"));
+        router.update([Some(true); 2], &pair, &outputs, &[], &mut routes);
+        assert_eq!(routes.current(eConsole).as_deref(), Some("pods"));
+    }
+
+    #[test]
+    fn the_role_goes_back_from_speakers_windows_moved_it_to() {
+        let (pair, mut outputs, mut routes) = fixture();
+        outputs.push(Endpoint { id: "monitor".into(), name: "Monitor".into(), state: DEVICE_STATE_ACTIVE.0, ..Default::default() });
+        routes.defaults.insert(eConsole.0, "pods".into());
+        let mut router = Router::default();
+        router.update([Some(false); 2], &pair, &outputs, &[], &mut routes);
+        assert_eq!(routes.current(eConsole).as_deref(), Some("speakers"));
+        routes.defaults.insert(eConsole.0, "monitor".into());
         router.update([Some(true); 2], &pair, &outputs, &[], &mut routes);
         assert_eq!(routes.current(eConsole).as_deref(), Some("pods"));
     }
