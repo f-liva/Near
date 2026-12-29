@@ -40,17 +40,16 @@ const COALESCE_DELAY: Duration = Duration::from_millis(250);
 const LOST_RECHECK: Duration = Duration::from_secs(3);
 // At most one audio reconnect per this period, so a device that stays broken never loops.
 const HEAL_INTERVAL: Duration = Duration::from_secs(60);
-// Windows connects a pair's stereo audio about a second after the link comes up.
+// Windows connects a pair's stereo audio about a second after a link it made itself.
 const STEREO_GRACE: Duration = Duration::from_secs(12);
 // A pair without a connected stereo output is checked again every this often.
 const STEREO_RECHECK: Duration = Duration::from_secs(5);
-// How long after STEREO_GRACE a missing stereo output is only waited for. When the AirPods open the audio themselves
-// (they do after they made the link, such as when put on), Windows refuses their stream configuration, opens its own
-// some 10 s after the link came up, and shows the output as connected only some 20 s after that. Cycling the audio
-// service in that time closes the stream Windows just opened, and Windows does not open another by itself.
-const STEREO_PATIENCE: Duration = Duration::from_secs(35);
-// The waits after each step of the recovery (see `check_stereo`) before the next one looks again.
-const STEREO_STEP_WAITS: [Duration; 3] = [Duration::from_secs(35), Duration::from_secs(35), Duration::from_secs(35)];
+// How long a connect request is given before the next one. On a link the AirPods made, Windows rejects their stream
+// configuration (AirPods Max send an AAC one with two object types set), opens its own stream 6 to 10 s after the link
+// came up, and shows the output as connected up to 21 s after that when the pair's Hands-Free is not connected.
+const STEREO_CONNECT_WAIT: Duration = Duration::from_secs(40);
+// Connect requests per link-up.
+const STEREO_CONNECTS: u32 = 3;
 #[derive(Default)]
 struct State {
     // The default output changed: follow it.
@@ -338,7 +337,7 @@ impl DefaultOutputWatcher {
         std::thread::spawn(move || {
             std::thread::sleep(STEREO_GRACE);
             if let (Some(me), Some(session)) = (me.upgrade(), session.upgrade()) {
-                me.check_stereo(&session, revision, 0);
+                me.check_stereo(&session, revision);
             }
         });
     }
@@ -355,65 +354,52 @@ impl DefaultOutputWatcher {
         self.stereo_checks.lock().unwrap().get_mut(&address).is_some_and(|check| check.complete(revision))
     }
 
-    // A pair can be linked without stereo audio in Windows: back in range after the link dropped with only the audio
-    // control channel open, or with a stream Windows never opened. Silent until the next reconnect, so it is recovered
-    // here, gentlest step first: wait (step 0 only), ask Windows to connect the stereo audio, and from the second step on
-    // cycle the pair's audio service first, which sets it up from scratch. Windows does not connect the audio again by
-    // itself after a cycle, hence the request after it. Each step looks first and ends the check once the output is
-    // connected.
-    fn check_stereo(&self, session: &Arc<AapSession>, revision: u64, step: usize) {
+    // A pair can be linked without stereo audio in Windows, silent until the next reconnect: Windows rejected the stream
+    // the AirPods set up and opened none of its own. Windows is asked to connect the stereo audio, which opens the stream
+    // from its side and does nothing when it is open already; the request is repeated while the output stays missing.
+    // The pair's audio service is not cycled for this: that closes a stream Windows may just have opened, Windows opens
+    // no other afterwards, and the output it creates again can come up with a format the stream does not take. It is
+    // cycled only when the pair has no stereo output to send the request to.
+    fn check_stereo(&self, session: &Arc<AapSession>, revision: u64) {
         let address = session.address();
-        let patience = if step == 0 { STEREO_PATIENCE } else { Duration::ZERO };
-        if !self.stereo_missing(session, revision, patience) {
-            return;
-        }
         let name = mac::format(address);
-        if step == 0 {
-            log::warn("follow", format!("{name}: linked but Windows has no stereo audio for it; asking Windows to connect it"));
-        } else {
-            match native::reconnect_a2dp_if(address, || {
-                let current = self.stereo_check_pending(session, revision);
-                if current {
-                    log::warn("follow", format!("{name}: still no stereo audio; reconnecting it (step {step})"));
+        for attempt in 0..=STEREO_CONNECTS {
+            let patience = if attempt == 0 { STEREO_RECHECK } else { STEREO_CONNECT_WAIT };
+            if !self.stereo_missing(session, revision, patience) {
+                return;
+            }
+            if attempt == STEREO_CONNECTS {
+                break;
+            }
+            log::warn(
+                "follow",
+                format!(
+                    "{name}: linked but Windows has no stereo audio for it; asking Windows to connect it ({}/{STEREO_CONNECTS})",
+                    attempt + 1
+                ),
+            );
+            let mut hr = native::connect_stereo_audio(address);
+            if hr == native::NO_AUDIO_FILTER {
+                // No output to ask through: the cycle creates it again.
+                match native::reconnect_a2dp_if(address, || self.stereo_check_pending(session, revision)) {
+                    Some((off, on)) => log::info("follow", format!("no stereo output: audio service cycled, off={off} on={on}")),
+                    None => log::info("follow", "no stereo output: cycle skipped (stale check, pair not found, or just reconnected)"),
                 }
-                current
-            }) {
-                Some((off, on)) => log::info("follow", format!("stereo audio reconnect: off={off} on={on}")),
-                None => log::info("follow", "stereo audio reconnect skipped: stale check, pair not found, or just reconnected"),
+                if !self.stereo_check_pending(session, revision) {
+                    return;
+                }
+                std::thread::sleep(STEREO_RECHECK);
+                hr = native::connect_stereo_audio(address);
             }
-            if !self.stereo_check_pending(session, revision) {
-                return;
-            }
+            log::info("follow", format!("stereo audio connect request: 0x{hr:08X}"));
         }
-        let mut hr = native::connect_stereo_audio(address);
-        if hr != 0 && step > 0 {
-            // Right after a cycle Windows may still be creating the pair's output.
-            std::thread::sleep(STEREO_RECHECK);
-            hr = native::connect_stereo_audio(address);
+        if self.complete_stereo_check(address, revision) {
+            log::warn("follow", format!("{name}: still no stereo audio; giving up until the next link-up"));
         }
-        log::info("follow", format!("stereo audio connect request: 0x{hr:08X}"));
-        // The output shows as connected well after the request: the next step looks again, and the last only reports.
-        let Some(&wait) = STEREO_STEP_WAITS.get(step) else {
-            return;
-        };
-        let last = step + 1 == STEREO_STEP_WAITS.len();
-        let me = self.me.clone();
-        let session = Arc::downgrade(session);
-        std::thread::spawn(move || {
-            std::thread::sleep(wait);
-            let (Some(me), Some(session)) = (me.upgrade(), session.upgrade()) else {
-                return;
-            };
-            if !last {
-                me.check_stereo(&session, revision, step + 1);
-            } else if me.stereo_missing(&session, revision, Duration::ZERO) && me.complete_stereo_check(address, revision) {
-                log::warn("follow", format!("{}: still no stereo audio; giving up until the next link-up", mac::format(address)));
-            }
-        });
     }
 
-    // True when the pair is still linked without stereo audio after `patience` and a recovery step is due; a check that
-    // found the audio connected, or the pair's stereo service turned off, is completed here.
+    // True when the pair is still linked without stereo audio after `patience`; looks every STEREO_RECHECK meanwhile. A
+    // check that found the audio connected, or the pair's stereo service turned off, is completed here.
     fn stereo_missing(&self, session: &Arc<AapSession>, revision: u64, patience: Duration) -> bool {
         let address = session.address();
         let started = Instant::now();

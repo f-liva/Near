@@ -102,6 +102,14 @@ impl HciProxy {
             ls.dropping_pdu = u16_at(payload, 0) as usize + 4 > payload.len();
             return true;
         }
+        if cid == a.signal_remote && data.len() >= 4 && (data[0] & 0x0F) == 0x03 && (data[1] & 0x3F) == AVDTP_SET_CONFIGURATION {
+            // AirPods Max set two AAC object types in the configuration they send on a link they made, which Windows
+            // rejects (0xD6); Windows opens its own stream some seconds later.
+            log::info(
+                "a2dp",
+                format!("{:012X}: Windows rejected the AirPods' stream configuration, error 0x{:02X}", link.address, data[3]),
+            );
+        }
         if cid != a.signal_remote || data.len() < 2 || (data[0] & 0x0F) != 0 {
             // Not a single-packet AVDTP command.
             return false;

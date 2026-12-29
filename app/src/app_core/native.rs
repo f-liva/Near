@@ -791,6 +791,9 @@ pub fn send_oneshot(address: u64, property_id: KSPROPERTY_BTAUDIO, hands_free_on
     send_oneshot_to(address, property_id, hands_free_only, false)
 }
 
+/// What `send_oneshot` and `connect_stereo_audio` return when the pair has no BT audio filter to send to.
+pub const NO_AUDIO_FILTER: i32 = 0x8007_0490u32 as i32; // HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+
 /// KSPROPERTY_ONESHOT_RECONNECT on the pair's stereo (A2DP) filters only: asks Windows to open the pair's stereo audio
 /// itself. Unlike `reconnect_a2dp` it leaves the device and its outputs in place. Same return semantics as
 /// `send_oneshot`; the output shows as connected some time later (20 s seen), not when this returns.
