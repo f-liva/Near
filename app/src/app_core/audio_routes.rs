@@ -433,7 +433,7 @@ struct Pass {
     saved_idle: bool,
     linked: bool,
     restore_until: Option<Instant>,
-    // The real output that was Windows' default while the pair was away: where its sound goes back to.
+    // The speakers last seen as Windows' default, other than by Near's own switch: where the pair's sound goes back to.
     before: Option<String>,
 }
 
@@ -602,15 +602,18 @@ impl AudioRouting {
             pass.saved = ConnectionRoutes::capture(&pair, &outputs, &routes);
             pass.saved_idle = !devices.iter().any(|d| d.link_up);
             pass.restore_until = None;
-            if let Some(id) = routes.current(eConsole)
-                && outputs.iter().any(|e| e.id == id && is_speaker_target(e, &pair))
-            {
-                pass.before = Some(id);
-            }
         } else if !pass.linked {
             pass.restore_until = Some(Instant::now() + RESTORE_WINDOW);
         }
         pass.linked = linked;
+        // The speakers in use, with the pair away or linked. Speakers Near switched to itself are not taken: picked
+        // for want of any, they would stay the ones to go back to.
+        if let Some(id) = routes.current(eConsole)
+            && (pass.router.previous.is_empty() || id != pass.router.last)
+            && outputs.iter().any(|e| e.id == id && is_speaker_target(e, &pair))
+        {
+            pass.before = Some(id);
+        }
         if pass.restore_until.is_some_and(|until| Instant::now() < until) {
             pass.saved.restore(&pair, &outputs, &mut routes);
         } else if pass.restore_until.take().is_some() {
